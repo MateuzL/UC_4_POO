@@ -1,7 +1,6 @@
 {% extends "base.html" %}
 
 {% block conteudo %}
-
         <div class="container mt-5">
             <h2>RESERVA DE SALAS - SENAC</h2>
 
@@ -63,11 +62,11 @@
 
             </form>
 
-            <form method="POST" action="{{ url_for('logout') }}" class="mt-3">
+            <form method="POST" action="{{ url_for('logout') }}">
                 <button type="submit" class="btn btn-outline-danger">
                     Sair
                 </button>
             </form>
         </div>
 
-{% endblock %}
+  {% endblock %}

@@ -82,11 +82,24 @@ def reservar():
             app.logger.exception('Falha ao carregar as salas')
             return render_template('erro.html', mensagem="Não foi possivel carregar o formulário."), 500
         finally:
-            if cursor is not None:
-                cursor.close()
-            if conexao is not None and conexao.is_connected():
-                conexao.close()    
+            if cursor: cursor.close()
+            if conexao and conexao.is_connected(): conexao.close()    
 
+    if request.method == "GET":
+        conexao = conectar_banco()
+        cursor = conexao.cursor(dictionary=True)
+
+        try:
+            cursor.execute(""" SELECT id_sala, nome
+                            FROM sala
+                            WHERE ativa = 1
+                            ORDER BY nome""")
+            salas = cursor.fetchall()
+        finally:
+            cursor.close()
+            conexao.close()
+        return render_template("reservar.html", salas=salas)
+    
     #Lê e valida os dados enviados
     try:
         id_sala = int(request.form["id_sala"])
@@ -249,20 +262,22 @@ def minhas_reservas():
         cursor = conexao.cursor(dictionary=True)
 
         cursor.execute("""
-        SELECT r.id_reserva, s.nome AS nome_sala, r.data_reserva, r.hora_inicio, r.hora_fim, r.finalidade, r.status
-        FROM reserva AS r
-        INNER JOIN sala AS s ON r.id_sala = s.id_sala
-        WHERE r.id_usuario = %s
-        ORDER BY
-        r.data_reserva DESC,
-        r.hora_inicio DESC""", (id_usuario,))
+                SELECT r.id_reserva, s.nome AS nome_sala,
+                r.data_reserva, r.hora_inicio, r.hora_fim,
+                r.finalidade, r.status 
+                FROM reserva AS r
+                INNER JOIN sala AS s ON r.id_sala = s.id_sala
+                WHERE r.id_usuario = %s
+                ORDER BY 
+                r.data_reserva DESC,
+                r.hora_inicio DESC""", (id_usuario,))
 
         reservas = cursor.fetchall()
         return render_template("minhas_reservas.html", reservas=reservas)
     
     except Exception:
         app.logger.exception("Erro ao consultar reservas")
-        flash("Não foi possível consultar suas reservas.", "danger")
+        flash("Não foi possivel consultar suas reservas.", "danger")
         return redirect(url_for("minhas_reservas"))
     
     finally:
@@ -285,20 +300,24 @@ def editar_reserva(id_reserva):
 
     try:
         conexao = conectar_banco()
+        conexao.start_transaction()
         cursor = conexao.cursor(dictionary=True)
 
         cursor.execute("""
-                SELECT id_reserva, id_usuario, id_sala, data_reserva, hora_inicio, hora_fim, finalidade, status
+                SELECT
+                id_reserva, id_usuario, id_sala, data_reserva,
+                hora_inicio, hora_fim, finalidade, status
                 FROM reserva
                 WHERE id_reserva = %s
                 AND id_usuario = %s
-                AND status = 'Confirmada' """, (id_reserva, id_usuario))
+                AND status = 'Confirmada'
+                """,(id_reserva, id_usuario))
         reserva = cursor.fetchone()
 
         if reserva is None:
             flash("Reserva não encontrada ou sem permissão.", "danger")
             return redirect( url_for("minhas_reservas"))
-
+        
         cursor.execute("""
                 SELECT id_sala, nome
                 FROM sala
@@ -309,8 +328,9 @@ def editar_reserva(id_reserva):
         if request.method == "GET":
             reserva["hora_inicio"] = formatar_hora(reserva["hora_inicio"])
             reserva["hora_fim"] = formatar_hora(reserva["hora_fim"])
+
             return render_template("editar_reserva.html", reserva=reserva, salas=salas)
-        
+
         id_sala = request.form.get("id_sala", type=int)
         data_reserva = request.form.get("data_reserva", "")
         hora_inicio = request.form.get("hora_inicio", "")
@@ -326,29 +346,27 @@ def editar_reserva(id_reserva):
         ]):
             flash("Preencha todos os campos.", "warning")
             return redirect(request.url)
-
         try:
             data_obj = date.fromisoformat(data_reserva)
-            inicio_obj = datetime.strptime(hora_inicio, "%H:%M").time()
+            inicio_ojb = datetime.strptime(hora_inicio, "%H:%M").time()
             fim_obj = datetime.strptime(hora_fim, "%H:%M").time()
         except ValueError:
-            flash("Data ou horário inválidade.", "danger")
+            flash("Data ou horário inválido.", "danger")
             return redirect(request.url)
-
         if data_obj < date.today():
             flash("Não é permitido reservar datas passadas.", "warning")
             return redirect(request.url)
-
-        if inicio_obj >= fim_obj:
+        if inicio_ojb >= fim_obj:
             flash("A hora inicial deve ser menor que a final.", "warning")
             return redirect(request.url)
 
         cursor.execute("""
-                SELECT id_sala
-                FROM sala
-                WHERE id_sala = %s
-                AND ativa = 1
-                FOR UPDATE""", (id_sala,))
+                    SELECT id_sala
+                    FROM sala
+                    WHERE id_sala = %s
+                    AND ativa = 1
+                    FOR UPDATE""", (id_sala,))
+
         sala = cursor.fetchone()
         if sala is None:
             flash("A sala selecionada está indisponível.", "danger")
@@ -359,43 +377,60 @@ def editar_reserva(id_reserva):
                 FROM reserva
                 WHERE id_sala = %s
                 AND data_reserva = %s
+                AND status = 'Confirmada'
                 AND hora_inicio < %s
                 AND hora_fim > %s
-                AND id_reserva <> %s""", (id_sala, data_reserva, hora_fim, hora_inicio, id_reserva))
+                AND id_reserva <> %s""",
+                (
+                    id_sala,
+                    data_reserva,
+                    hora_fim,
+                    hora_inicio,
+                    id_reserva
+                ))
         resultado = cursor.fetchone()
         if resultado["total"] > 0:
             flash("Já existe uma reserva nesse horário.", "danger")
             return redirect(request.url)
 
         cursor.execute("""
-                UPDATE reserva
-                SET 
-                    id_sala = %s,
-                    data_reserva = %s,
-                    hora_inicio = %s,
-                    hora_fim = %s,
-                    finalidade = %s
-                    WHERE id_reserva = %s
-                    AND id_usuario = %s
-                    AND status = 'Confirmada' """, (id_sala, data_reserva, hora_inicio, hora_fim, finalidade, id_reserva, id_usuario))
-
+            UPDATE reserva
+            SET
+                id_sala = %s,
+                data_reserva = %s,
+                hora_inicio = %s,
+                hora_fim = %s,
+                finalidade = %s
+                WHERE id_reserva = %s
+                AND id_usuario = %s
+                AND status = 'Confirmada'""",
+                (
+                    id_sala,
+                    data_reserva,
+                    hora_inicio,
+                    hora_fim,
+                    finalidade,
+                    id_reserva,
+                    id_usuario
+                ))
         conexao.commit()
-        flash("Reserva atualizada com sucesso!", "success")
+        flash("Reserva atualizada com sucesso!","success")
         return redirect(url_for("minhas_reservas"))
 
-    except Exception:
+    except Exception as erro:
         if conexao is not None:
             conexao.rollback()
-        app.logger.exception("Erro ao editar reserva")
-        flash("Não foi possível atualizar a reserva.", "danger")
-        return redirect(url_for("minhas_reservas"))
 
+        app.logger.exception("Erro ao editar reserva")
+        flash("Não foi possivel atualizar a reserva.", "danger")
+        return redirect(url_for("minhas_reservas"))
+        
     finally:
         if cursor is not None:
             cursor.close()
         if conexao is not None:
             conexao.close()
-    
+
 def formatar_hora(valor):
     if isinstance(valor, timedelta):
         total_segundos = int(valor.total_seconds())
@@ -403,8 +438,51 @@ def formatar_hora(valor):
         minutos = (total_segundos % 3600) // 60
 
         return f"{horas:02d}:{minutos:02d}"
-    return str(valor)[:5]
+    return str(valor)[:5] 
 
+@app.route("/reservas/<int:id_reserva>/cancelar", methods=["POST"])
+@login_obrigatorio
+def cancelar_reserva(id_reserva):
+    id_usuario = session["id_usuario"]
+
+    conexao = None
+    cursor = None
+
+    try:
+        conexao = conectar_banco()
+        cursor = conexao.cursor()
+
+        cursor.execute("""
+                UPDATE reserva
+                SET status = 'Cancelado' 
+                WHERE id_reserva = %s
+                    AND id_usuario = %s
+                    AND status = 'Confirmada'
+                    """, (id_reserva, id_usuario))
+
+        if cursor.rowcount == 0:
+            conexao.rollback()
+
+            flash("Reserva não encontrada", "warning")
+            return redirect( url_for("minhas_reservas"))
+
+        conexao.commit()
+
+        flash("Reserva cancelada com sucesso!", "success")
+        return redirect( url_for("minhas_reservas"))
+
+    except Exception:
+        if conexao is not None:
+            conexao.rollback()
+            app.logger.exception("Erro ao cancelar a reserva")
+            flash("Não foi possível cancelar a reserva.", "danger")
+            return redirect( url_for("minhas_reservas"))
+
+    finally:
+        if cursor is not None:
+            cursor.close()
+        if conexao is not None:
+            conexao.close()
 
 if __name__ == "__main__":
     app.run(debug=os.getenv('FLASK_DEBUG') == '1')
