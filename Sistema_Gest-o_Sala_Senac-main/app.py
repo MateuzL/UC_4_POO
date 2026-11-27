@@ -4,8 +4,9 @@ from flask import (request, render_template, redirect, flash, url_for, session)
 from datetime import date, datetime
 from mysql.connector import Error
 import mysql.connector
+from mysql.connector import IntegrityError
 from dotenv import load_dotenv
-from werkzeug.security import check_password_hash
+from werkzeug.security import (check_password_hash, generate_password_hash)
 from functools import wraps
 from datetime import timedelta
 
@@ -14,6 +15,10 @@ app = Flask(__name__)
 app.secret_key = os.environ["FLASK_SECRET_KEY"]
 if not app.secret_key:
     raise RuntimeError("Configure a CHAVE SECRETA no arquivo .env")
+
+SUPERUSUARIO = 1
+ADMINISTRATIVO = 2
+DOCENTE = 3
 
 def login_obrigatorio(funcao):
     @wraps(funcao)
@@ -26,19 +31,41 @@ def login_obrigatorio(funcao):
 
     return verificar
 
+def perfil_obrigatorio(*perfis_permitidos):
+    def decorador(funcao):
+        @wraps(funcao)
+        def verificar_perfil(*args, **kwargs):
+            #Verificar se o usuario está autenticado
+            if "id_usuario" not in session:
+                flash("Realize o login para continuar.", "warning")
+                return redirect(url_for("login"))
+            #Recupera o perfil do usuário
+            perfil_usuario = session.get("id_perfil")
+            #Verifica se o perfil possui permissão
+            if perfil_usuario not in perfis_permitidos:
+                flash("Você não possui permissão para acessar esta página.", "danger")
+                return redirect(url_for("dashboard"))
+            return funcao(*args, **kwargs)
+        return verificar_perfil
+    return decorador
+
 def conectar_banco():
 #ABRE A CONEXAO COM MYSQL USANDO O ARQUIVO .ENV
     return mysql.connector.connect(
         host=os.getenv("DB_HOST"),
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
-        database=os.getenv("DB_NAME"),
-        port=int(os.getenv("DB_PORT", "3307"))
+        database=os.getenv("DB_NAME")
     )
 
 @app.route("/")
 def inicio():
     return "<h1>Bem-Vindo ao Sistema de Reserva de Sala do Senac</h1>"
+
+@app.route("/administracao")
+@perfil_obrigatorio(SUPERUSUARIO, ADMINISTRATIVO)
+def administracao():
+    return render_template("administracao.html")
 
 @app.route("/salas")
 @login_obrigatorio
@@ -454,16 +481,16 @@ def cancelar_reserva(id_reserva):
 
         cursor.execute("""
                 UPDATE reserva
-                SET status = 'Cancelado' 
+                SET status = 'Cancelada'
                 WHERE id_reserva = %s
                     AND id_usuario = %s
                     AND status = 'Confirmada'
                     """, (id_reserva, id_usuario))
-
         if cursor.rowcount == 0:
             conexao.rollback()
 
             flash("Reserva não encontrada", "warning")
+
             return redirect( url_for("minhas_reservas"))
 
         conexao.commit()
@@ -475,14 +502,234 @@ def cancelar_reserva(id_reserva):
         if conexao is not None:
             conexao.rollback()
             app.logger.exception("Erro ao cancelar a reserva")
-            flash("Não foi possível cancelar a reserva.", "danger")
+            flash("Não foi possivel cancelar a reserva", "danger")
             return redirect( url_for("minhas_reservas"))
-
     finally:
         if cursor is not None:
             cursor.close()
         if conexao is not None:
             conexao.close()
+
+@app.route("/todas-reservas")
+@perfil_obrigatorio(SUPERUSUARIO, ADMINISTRATIVO)
+def todas_reservas():
+    conexao = None
+    cursor = None
+    try:
+        conexao = conectar_banco()
+        cursor = conexao.cursor(dictionary=True)
+        cursor.execute("""
+                SELECT
+                    r.id_reserva,
+                    u.nome AS nome_usuario,
+                    s.nome AS nome_sala,
+                    r.data_reserva,
+                    r.hora_inicio,
+                    r.hora_fim,
+                    r.finalidade,
+                    r.status
+                    FROM reserva r
+                    INNER JOIN usuario u
+                        ON r.id_usuario = u.id_usuario
+                    INNER JOIN sala s
+                        ON r.id_sala = s.id_sala
+                    ORDER BY
+                        r.data_reserva DESC,
+                        r.hora_inicio DESC
+                    """)
+        reservas = cursor.fetchall()
+        return render_template("todas_reservas.html", reservas=reservas)
+
+    except Exception:
+        app.logger.exception(
+            "Erro ao consultar todas as reservas.", "danger"
+        )
+        flash("Não foi possivel consultar as reservas.", "danger")
+        return redirect(url_for("dashboard"))
+    finally:
+        if cursor is not None:
+            cursor.close()
+
+        if conexao is not None:
+            conexao.close()
+
+@app.route("/usuarios")
+@perfil_obrigatorio(SUPERUSUARIO)
+def listar_usuarios():
+    conexao = conectar_banco()
+    cursor = conexao.cursor(dictionary=True)
+    try:
+        cursor.execute("""
+                SELECT
+                    u.id_usuario,
+                    u.nome,
+                    u.email,
+                    u.ativo,
+                    p.nome AS nome_perfil
+                FROM usuario u
+                INNER JOIN perfil p
+                    ON u.id_perfil = p.id_perfil
+                ORDER BY u.nome
+                """)
+        usuarios = cursor.fetchall()
+        return render_template("usuarios.html", usuarios=usuarios)
+    finally:
+        cursor.close()
+        conexao.close()
+
+@app.route("/usuarios/cadastrar", methods=["GET", "POST"])
+@perfil_obrigatorio(SUPERUSUARIO)
+def cadastrar_usuario():
+    conexao = conectar_banco()
+    cursor = conexao.cursor(dictionary=True)
+
+    try:
+        cursor.execute("""
+                SELECT id_perfil, nome
+                FROM perfil
+                ORDER BY id_perfil
+            """)
+        perfis = cursor.fetchall()
+
+        if request.method == "POST":
+            nome = request.form.get("nome", "").strip()
+            email = request.form.get("email", "").strip().lower()
+            senha = request.form.get("senha", "")
+            id_perfil = request.form.get("id_perfil", type=int)
+
+            if not all([nome, email, senha, id_perfil]):
+                flash("Preencha todos os campos", "warning")
+                return redirect(request.url)
+            if len(nome) > 100 or len(email) > 120:
+                flash("Nome ou e-mail muito longo.", "warning")
+                return redirect(request.url)
+            if "@" not in email:
+                flash("Informe um e-mail válido.","warning")
+                return redirect(request.url)
+            if id_perfil not in [
+                p["id_perfil"] for p in perfis
+            ]:
+                flash("Perfil inválido", "warning")
+                return redirect(request.url)
+            if len(senha) < 8:
+                flash("A senha deve possui pelo menos 8 caracteres.", "warning")
+                return redirect(request.url)
+            senha_hash = generate_password_hash(senha)
+
+            cursor.execute("""
+                    INSERT INTO usuario
+                        (id_perfil, nome, email, senha, ativo)
+                    VALUES
+                        (%s, %s, %s, %s, 1)
+                    """, (id_perfil, nome, senha_hash))
+            conexao.commit()
+            flash("Usuário cadastrado com sucesso!","success")
+            return redirect(url_for("lista_usuario"))
+        return render_template("cadastrar_usuario.html", perfis=perfis)
+
+    except IntegrityError as erro:
+        conexao.roolback()
+        if erro.errno == 1062:
+            flash("este e-mail já está cadastrado.","warning")
+        else:
+            app.logger.exception("Erro de integridade")
+            flash("Não foi possivel cadastrar.","danger")
+        return redirect(request.url)
+    finally:
+        cursor.close()
+        conexao.close()
+
+@app.route("/usuarios/<int:id_usuario>/editar", methods=["GET", "POST"])
+@perfil_obrigatorio(SUPERUSUARIO)
+def editar_usuario(id_usuario):
+    conexao = conectar_banco()
+    cursor = conexao.cursor(dictionary=True)
+
+    try:
+        cursor.execute("""
+                SELECT id_perfil, nome
+                FROM perfil
+                WHERE id_perfil = 1
+                FOR UPDATE
+            """)
+        cursor.fetchone()
+
+        #Busca o usuario
+        cursor.execute("""
+                SELECT id_usuario, nome, email, id_perfil, ativo
+                FROM usuario
+                WHERE id_usuario = %s""", (id_usuario,))
+        usuario = cursor.fetchone()
+
+        if usuario is None:
+            flash("Usuário não encontrado", "danger")
+            return redirect(url_for("listar_usuarios"))
+
+        #Busca de perfis
+        cursor.execute("""
+                    SELECT id_perfil, nome
+                    FROM perfil
+                    ORDER BY id_perfil
+                    """)
+        perfis = cursor.fetchall()
+
+        if request.method == "POST":
+            nome = request.form.get("nome", "").strip()
+            email = request.form.get("email", "").strip().lower()
+            id_perfil = request.form.get("id_perfil", type=int)
+
+            if not all([nome, email, id_perfil]):
+                flash("Preencha todos os campos", "warning")
+                return redirect(request.url)
+            if len(nome) > 100 or len(email) > 120:
+                flash("Nome ou e-mail muito longo.", "warning")
+                return redirect(request.url)
+            if id_perfil not in [
+                p["id_perfil"] for p in perfis
+            ]:
+                flash("Perfil inválido", "warning")
+                return redirect(request.url)
+            if (id_usuario == session["id_usuario"] and id_perfil != SUPERUSUARIO):
+                flash("Você não pode remever seu próprio perfil.", "warning")
+                return redirect(request.url)
+
+            if(usuario["ativo"] == 1 and usuario["id_perfil"] == SUPERUSUARIO and id_perfil != SUPERUSUARIO):
+                cursor.execute("""
+                        SELECT COUNT(*) AS total
+                        FROM usuario
+                        WHERE id_perfil = 1 AND ativo = 1
+                        """)
+                if cursor.fetchone()["total"] <= 1:
+                    flash("Mantenha pelo menos um SUPERUSUARIO ativo", "warning")
+                    return redirect(request.url)
+
+                cursor.execute("""
+                        UPDATE usuario
+                            SET nome = %s,
+                                email = %s
+                                id_perfil = %s
+                            WHERE id_usuario = %s
+                        """,(nome, email, id_perfil, id_usuario))
+                conexao.commit()
+
+                if id_usuario == session["id_usuario"]:
+                    session["nome"] = nome
+                    flash("Usário atualizado com sucesso!", "success")
+                    return redirect(url_for("listar_usuarios"))
+
+                return render_template("editar_usuario.html", usuario=usuario, perfis=perfis)
+
+    except IntegrityError as erro:
+        conexao.roolback()
+        if erro.errno == 1062:
+            flash("este e-mail já está em uso.","warning")
+        else:
+            app.logger.exception("Erro de integridade")
+            flash("Não foi possivel atualizar.","danger")
+        return redirect(request.url)
+    finally:
+        cursor.close()
+        conexao.close()
 
 if __name__ == "__main__":
     app.run(debug=os.getenv('FLASK_DEBUG') == '1')
