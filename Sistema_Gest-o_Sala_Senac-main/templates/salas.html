@@ -1,20 +1,25 @@
+
 {% extends "base.html" %}
 
 {% block conteudo %}
 <h1>Salas Cadastradas no Sistema</h1>
+
 <div class="border rounded-3 overflow-auto">
 
     <table class="table table-striped mb-0">
+
         <thead>
             <tr>
                 <th scope="col">ID</th>
                 <th scope="col">Nome</th>
                 <th scope="col">Capacidade</th>
                 <th scope="col">Tipo</th>
-                <th scope="col">Descricao</th>
+                <th scope="col">Descrição</th>
                 <th scope="col">Ativo</th>
             </tr>
+        </thead>
 
+        <tbody>
             {% for sala in salas %}
             <tr>
                 <td>{{ sala.id_sala }}</td>
@@ -22,15 +27,26 @@
                 <td>{{ sala.capacidade }}</td>
                 <td>{{ sala.tipo }}</td>
                 <td>{{ sala.descricao }}</td>
-                <td>{{ sala.ativa }}</td>
+                <td>
+                    {% if sala.ativa == 1 %}
+                    <span class="badge bg-success">
+                        Ativa
+                    </span>
+                    {% else %}
+                    <span class="badge bg-danger">
+                        Inativa
+                    </span>
+                    {% endif %}
+                </td>
             </tr>
             {% endfor %}
-        </thead>
+        </tbody>
+
     </table>
 
 </div>
 
-<a href="{{ url_for('dashboard')}}" class="btn btn-outline-secondary mt-3">
+<a href="{{ url_for('dashboard') }}" class="btn btn-outline-secondary mt-3">
     Voltar
 </a>
 
